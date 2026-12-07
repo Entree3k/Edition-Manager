@@ -1,0 +1,13 @@
+# Runtime files created by Edition Manager
+logs/
+cache/
+metadata_backup/
+config/module_presets.json
+config/*.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/

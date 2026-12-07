@@ -16,7 +16,9 @@ from PySide6.QtCore import Qt
 from .. import config, cron
 from ..config import ALL_MODULES, Config
 from ..editions import format_title
+from ..net import webhook_url
 from ..paths import PRESETS_FILE
+from ..providers.rating import clear_letterboxd_cache, letterboxd_cache_size
 from . import theme
 from .widgets import MODULE_INFO, ModulesList, TimePicker, Toast
 
@@ -36,6 +38,8 @@ class SettingsDialog(QtWidgets.QDialog):
         self.resize(960, 760)
         self.setMinimumSize(820, 620)
         self.cfg: Config = config.load()
+        self.run_wizard_requested = False
+        self._webhook_secret = self.cfg.webhook_secret
         self._toast = Toast(self)
         self._test_result.connect(self._on_test_result)
         self._libs_result.connect(self._on_libs_result)
@@ -148,6 +152,11 @@ class SettingsDialog(QtWidgets.QDialog):
         self.test_status = QtWidgets.QLabel("")
         test_row.addWidget(self.btn_test)
         test_row.addWidget(self.test_status, 1)
+        btn_wizard = QtWidgets.QPushButton("Run Setup Wizard…")
+        btn_wizard.setObjectName("Outlined")
+        btn_wizard.setToolTip("Walk through connecting, libraries, modules and automation step by step.")
+        btn_wizard.clicked.connect(self._request_wizard)
+        test_row.addWidget(btn_wizard)
         form.addRow("", test_row)
         layout.addLayout(form)
 
@@ -190,9 +199,63 @@ class SettingsDialog(QtWidgets.QDialog):
         hook_row.addWidget(self.webhook_port)
         layout.addLayout(hook_row)
         layout.addWidget(self._hint(
-            "Point a Plex webhook at http://<this-machine>:<port>/edition-manager "
-            "to tag movies automatically as they are added."))
+            "Add this URL in Plex Web → Settings → Webhooks (requires Plex Pass) to tag movies as they "
+            "are added. It includes a secret so only your Plex server can trigger processing — keep it private."))
+        url_row = QtWidgets.QHBoxLayout()
+        url_row.setSpacing(6)
+        self.webhook_url = QtWidgets.QLineEdit()
+        self.webhook_url.setReadOnly(True)
+        self.webhook_url.setEchoMode(QtWidgets.QLineEdit.Password)
+        btn_show_url = QtWidgets.QPushButton("Show")
+        btn_show_url.setObjectName("Outlined")
+        btn_show_url.setCheckable(True)
+        btn_show_url.setFixedWidth(64)
+        btn_show_url.toggled.connect(lambda on: (
+            self.webhook_url.setEchoMode(QtWidgets.QLineEdit.Normal if on else QtWidgets.QLineEdit.Password),
+            btn_show_url.setText("Hide" if on else "Show")))
+        btn_copy = QtWidgets.QPushButton("Copy")
+        btn_copy.setObjectName("Outlined")
+        btn_copy.clicked.connect(self._copy_webhook_url)
+        btn_new_secret = QtWidgets.QPushButton("New Secret")
+        btn_new_secret.setObjectName("Outlined")
+        btn_new_secret.setToolTip("Generate a new secret. The old URL stops working; update it in Plex.")
+        btn_new_secret.clicked.connect(self._regenerate_secret)
+        url_row.addWidget(self.webhook_url, 1)
+        url_row.addWidget(btn_show_url)
+        url_row.addWidget(btn_copy)
+        url_row.addWidget(btn_new_secret)
+        layout.addLayout(url_row)
+        self.webhook_enabled.toggled.connect(self._update_webhook_url)
+        self.webhook_port.valueChanged.connect(self._update_webhook_url)
+        self._update_webhook_url()
         return tab
+
+    def _request_wizard(self) -> None:
+        """Close Settings without saving and ask the main window to open the setup wizard."""
+        self.run_wizard_requested = True
+        self.reject()
+
+    def _update_webhook_url(self, *_args) -> None:
+        if self.webhook_enabled.isChecked() and not self._webhook_secret:
+            self._webhook_secret = config.new_webhook_secret()
+        preview = replace(self.cfg, webhook_port=self.webhook_port.value(), webhook_secret=self._webhook_secret)
+        self.webhook_url.setText(webhook_url(preview) if self._webhook_secret else "")
+        self.webhook_url.setPlaceholderText("Enable the webhook to generate its URL")
+
+    def _copy_webhook_url(self) -> None:
+        if self.webhook_url.text():
+            QtGui.QGuiApplication.clipboard().setText(self.webhook_url.text())
+            self._toast.show_message("Webhook URL copied")
+
+    def _regenerate_secret(self) -> None:
+        reply = QtWidgets.QMessageBox.question(
+            self, "New webhook secret",
+            "Generate a new secret?\n\nThe current webhook URL will stop working until you update it "
+            "in Plex. The change takes effect when you save.")
+        if reply == QtWidgets.QMessageBox.Yes:
+            self._webhook_secret = config.new_webhook_secret()
+            self._update_webhook_url()
+            self._toast.show_message("New secret generated — save, then update the URL in Plex")
 
     def _server_base(self) -> str:
         return self.server_address.text().strip().rstrip("/")
@@ -519,7 +582,36 @@ class SettingsDialog(QtWidgets.QDialog):
         self.tmdb_key = QtWidgets.QLineEdit(self.cfg.tmdb_api_key)
         self.tmdb_key.setEchoMode(QtWidgets.QLineEdit.Password)
         form.addRow("TMDb API Key", self.tmdb_key)
+
+        cache_row = QtWidgets.QHBoxLayout()
+        cache_row.setSpacing(10)
+        self.lb_cache_days = QtWidgets.QSpinBox()
+        self.lb_cache_days.setRange(0, 365)
+        self.lb_cache_days.setValue(self.cfg.letterboxd_cache_days)
+        self.lb_cache_days.setSuffix(" days")
+        self.lb_cache_days.setSpecialValueText("Every run")
+        self.btn_clear_lb = QtWidgets.QPushButton()
+        self.btn_clear_lb.setObjectName("Outlined")
+        self.btn_clear_lb.clicked.connect(self._clear_lb_cache)
+        self._update_lb_cache_button()
+        cache_row.addWidget(self.lb_cache_days)
+        cache_row.addWidget(self.btn_clear_lb)
+        cache_row.addStretch(1)
+        form.addRow("Refresh Letterboxd", cache_row)
+        form.addRow(self._hint(
+            "Letterboxd ratings are saved on disk so runs are fast, and fetched again after this many "
+            "days so they stay accurate. Clear the cache to refresh every rating on the next run."))
         return tab
+
+    def _update_lb_cache_button(self) -> None:
+        count = letterboxd_cache_size()
+        self.btn_clear_lb.setText(f"Clear Cached Ratings ({count:,})")
+        self.btn_clear_lb.setEnabled(count > 0)
+
+    def _clear_lb_cache(self) -> None:
+        clear_letterboxd_cache()
+        self._update_lb_cache_button()
+        self._toast.show_message("Cached ratings cleared — they'll be fetched fresh next run")
 
     # ---- Performance tab ----------------------------------------------------------
 
@@ -766,10 +858,12 @@ class SettingsDialog(QtWidgets.QDialog):
 
         kind = self.sched_freq.currentData()
         expr = self._cron_from_ui()
-        if len(expr.split()) != 5:
+        try:
+            cron.parse(expr)
+        except ValueError as err:
             self.sched_summary.setText(
                 f'<span style="color:{t.danger}; font-weight:600;">Invalid cron expression</span> '
-                "- expected 5 fields: minute hour day month weekday.")
+                f"- {html.escape(str(err))}. Format: minute hour day month weekday.")
             return
 
         if kind == "daily":
@@ -814,17 +908,27 @@ class SettingsDialog(QtWidgets.QDialog):
             cfg.rating_source = "imdb"  # historical key for the TMDb source
         cfg.rotten_tomatoes_type = "critic" if self.rt_critics.isChecked() else "audience"
         cfg.tmdb_api_key = self.tmdb_key.text().strip()
+        cfg.letterboxd_cache_days = self.lb_cache_days.value()
         cfg.max_workers = self.max_workers.value()
         cfg.batch_size = self.batch_size.value()
         cfg.separator = f" {self.template_separator.text().strip() or '•'} "
         cfg.max_length = self.template_max_length.value()
         cfg.webhook_enabled = self.webhook_enabled.isChecked()
         cfg.webhook_port = self.webhook_port.value()
+        cfg.webhook_secret = self._webhook_secret
         cfg.primary_color = self._accent_color
         cfg.dark_mode = self.dark_mode.isChecked()
         cfg.scheduler_enabled = self.scheduler_enabled.isChecked()
         expr = self._cron_from_ui()
-        cfg.scheduler_cron = expr if len(expr.split()) == 5 else "0 3 * * *"
+        if cfg.scheduler_enabled and not cron.is_valid(expr):
+            self.navigation.setCurrentRow(self.navigation.count() - 1)
+            QtWidgets.QMessageBox.warning(
+                self, "Invalid schedule",
+                "The cron expression is not valid. Fix it or choose a different schedule before saving.")
+            return
+        cfg.scheduler_cron = expr if cron.is_valid(expr) else "0 3 * * *"
+        # The scheduler may have recorded a run while this dialog was open; keep it.
+        cfg.scheduler_last_run = config.load().scheduler_last_run
 
         config.save(cfg)
         self.accept()

@@ -59,8 +59,16 @@ def setup_console() -> None:
             pass
 
 
-def setup_logging(level=logging.INFO) -> None:
-    """Configure root logging with timestamped, token-masked output on stdout."""
+LOG_FILE_MAX_BYTES = 2 * 1024 * 1024
+LOG_FILE_BACKUPS = 5
+
+
+def setup_logging(level=logging.INFO, log_file: str | None = "edition_manager.log") -> None:
+    """Configure root logging with timestamped, token-masked output on stdout.
+
+    When `log_file` is given, the same messages (plus level and source) are also
+    written to logs/<log_file>, rotated at 2 MB with 5 old files kept.
+    """
     root = logging.getLogger()
     if root.handlers:  # already configured
         return
@@ -68,3 +76,19 @@ def setup_logging(level=logging.INFO) -> None:
     handler.setFormatter(SecureFormatter("[%(asctime)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
     root.addHandler(handler)
     root.setLevel(level)
+
+    if log_file:
+        from logging.handlers import RotatingFileHandler
+
+        from .paths import LOG_DIR
+
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            file_handler = RotatingFileHandler(
+                LOG_DIR / log_file, maxBytes=LOG_FILE_MAX_BYTES,
+                backupCount=LOG_FILE_BACKUPS, encoding="utf-8", delay=True)
+            file_handler.setFormatter(SecureFormatter(
+                "[%(asctime)s] %(levelname)-7s %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"))
+            root.addHandler(file_handler)
+        except OSError as err:
+            root.warning(f"Could not open log file {log_file}: {err}")

@@ -80,6 +80,10 @@ The GUI supports:
     
 -   Optional webhook server for automatic processing when new movies are added
 
+-   A first-run **Setup Wizard** that walks you through connecting to Plex (re-run it any time from *Settings → Server*)
+
+-   **Run History** (*History…* in the Activity panel, or `Ctrl+H`) showing every past run, including scheduled and webhook runs
+
 
 ## Command Line Usage
 
@@ -95,9 +99,30 @@ Backup Edition metadata `python edition_manager.py --backup`
 
 Restore metadata from backup `python edition_manager.py --restore`
 
-Revert Last ---all or --reset `python edition_manager.py --undo`
+Revert Last --all or --reset `python edition_manager.py --undo`
 
 List available backups `python edition_manager.py --list-backups`
+
+> Only movies whose edition title actually needs to change are written to Plex, so re-running `--all` is fast and safe.
+> `--all` and `--reset` refuse to start if the undo snapshot can't be saved first.
+
+## Logs & Run History
+
+-   `logs/edition_manager.log` — everything the CLI and GUI operations log (rotated at 2 MB, 5 files kept)
+-   `logs/webhook.log` — the webhook server's log
+-   `logs/run_history.jsonl` — one line per run: what ran, what started it (you, the scheduler, the webhook or the command line), how it ended, and how many movies were updated / unchanged / failed
+
+Plex tokens, API keys and the webhook secret are masked in all logs.
+
+## Webhook
+
+Turn the webhook on in *Settings → Server*, then copy the **webhook URL** shown there into Plex Web → *Settings → Webhooks* (requires Plex Pass). It looks like:
+
+```
+http://<this-machine>:5000/edition-manager?token=<your webhook secret>
+```
+
+The secret is generated automatically and stored in `config.ini` (`[webhook] secret`). Requests without it are rejected, so other devices on your network can't trigger processing. Use **New Secret** in Settings if it ever leaks (then update the URL in Plex).
 
 ## Configuration
 
@@ -123,17 +148,27 @@ Edit the `config/config.ini` file to customize Edition Manager.
 
 ### [rating]
 
-`source` - Choose `imdb` or `rotten_tomatoes`
+`source` - Choose `letterboxd`, `rotten_tomatoes`, or `imdb` (TMDb score)
 
 `rotten_tomatoes_type` - `critic` or `audience`
 
-`tmdb_api_key` - Required for IMDb lookups via TMDb
+`tmdb_api_key` - Required for the `imdb` (TMDb) source
+
+`letterboxd_cache_days` - How long Letterboxd ratings are reused before being fetched again (default `7`; `0` = every run). Ratings are cached in `cache/letterboxd_ratings.json`
 
 ### [performance]
 
 `max_workers` - Number of concurrent threads
 
 `batch_size` - Movies processed per batch
+
+### [webhook]
+
+`enabled` - Start the webhook server with the GUI (`yes`/`no`)
+
+`host` / `port` - Where the webhook server listens (default `0.0.0.0:5000`)
+
+`secret` - Shared secret required in the webhook URL (generated automatically)
 
 ## Previews
 
@@ -166,6 +201,8 @@ Different module combinations yield unique Edition styles:
     ```
     
 -   Plex Media Server running and accessible
+
+-   To run the test suite: `pip install pytest` then `python -m pytest tests`
 
 
 ## Troubleshooting

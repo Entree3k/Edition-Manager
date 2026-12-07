@@ -30,7 +30,7 @@ _CUT_PATTERNS = [
 
 @provider("Cut", "cut")
 def cut(ctx: MovieContext) -> str | None:
-    name_low = ctx.file_name.lower()
+    name_low = ctx.tag_text.lower()
     for pattern, label in _CUT_PATTERNS:
         if re.search(pattern, name_low):
             return label
@@ -82,7 +82,7 @@ _CC_BAN = re.compile(r"(closed\.?captions?|caption|subs?|subtitles?)", re.I)
 
 @provider("Release", "release")
 def release(ctx: MovieContext) -> str | None:
-    low = ctx.file_name.lower()
+    low = ctx.tag_text.lower()
     if not low:
         return None
 

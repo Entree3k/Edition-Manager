@@ -1,4 +1,7 @@
-requests
-PySide6
-flask
-waitress
+requests>=2.34.2
+PySide6>=6.11
+flask>=3.1.3
+waitress>=3.0.2
+# Transitive dependencies pinned above versions with known vulnerabilities.
+urllib3>=2.8.0
+werkzeug>=3.1.9

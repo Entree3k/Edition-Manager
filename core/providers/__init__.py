@@ -8,7 +8,10 @@ detector found nothing and contributes nothing to the edition title.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Callable, TYPE_CHECKING
+
+from .naming import tag_text
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -21,6 +24,11 @@ class MovieContext:
     file_name: str       # basename of the largest media part
     config: "Config"
     plex: "PlexClient"
+
+    @cached_property
+    def tag_text(self) -> str:
+        """The release-tag part of file_name (after the year), so title words don't match."""
+        return tag_text(self.file_name, self.movie.get("title"), self.movie.get("year"))
 
 
 PROVIDERS: dict[str, Callable[[MovieContext], str | None]] = {}

@@ -2,26 +2,28 @@
 
 from __future__ import annotations
 
+import os
 import re
 
 from . import MovieContext, provider
+from .naming import tag_text
 
 
 @provider("Resolution", "resolution")
 def resolution(ctx: MovieContext) -> str | None:
     resolutions = set()
     for media in ctx.movie.get("Media", []):
-        res = media.get("videoResolution")
+        res = str(media.get("videoResolution") or "").strip().upper()
         if res:
-            res = res.upper()
             if res.isdigit():
-                res += "p"
+                res += "P"
             resolutions.add(res)
     if not resolutions:
         return None
-    order = ["480P", "576P", "720P", "1080P", "2K", "4K", "8K"]
+    order = ["SD", "480P", "576P", "720P", "1080P", "2K", "4K", "8K"]
     ordered = sorted(resolutions, key=lambda r: order.index(r) if r in order else len(order))
-    return " · ".join(ordered)
+    # Display "1080p", not "1080P"; labels like "4K" and "SD" stay as they are.
+    return " · ".join(r[:-1] + "p" if r.endswith("P") and r[:-1].isdigit() else r for r in ordered)
 
 
 _VIDEO_CODECS = {
@@ -68,7 +70,7 @@ def bitrate(ctx: MovieContext) -> str | None:
     max_size, best = 0, None
     for media in ctx.movie.get("Media", []):
         for part in media.get("Part", []):
-            size = part.get("size", 0)
+            size = part.get("size") or 0
             if size > max_size:
                 max_size = size
                 best = media.get("bitrate")
@@ -88,7 +90,7 @@ def size(ctx: MovieContext) -> str | None:
     max_size = 0
     for media in ctx.movie.get("Media", []):
         for part in media.get("Part", []):
-            max_size = max(max_size, part.get("size", 0))
+            max_size = max(max_size, part.get("size") or 0)
     if max_size <= 0:
         return None
     gib = max_size / 1024 ** 3
@@ -137,7 +139,8 @@ def _dr_from_stream(stream) -> str | None:
 
     is_dv = (
         "dolby vision" in disp_low or "dovi" in disp_low or " dv " in f" {disp_low} "
-        or "doviprofile" in stream or vdr == "dolby vision" or vdrt == "dolby vision"
+        or stream.get("DOVIPresent") or "DOVIProfile" in stream
+        or vdr == "dolby vision" or vdrt == "dolby vision"
     )
     if is_dv:
         has_hdr10_base = (
@@ -172,9 +175,11 @@ def dynamic_range(ctx: MovieContext) -> str | None:
     file_best = None
     for media in ctx.movie.get("Media", []):
         for part in media.get("Part", []):
-            fname = part.get("file") or ""
-            if not fname:
+            path = part.get("file") or ""
+            if not path:
                 continue
+            # Only the release-tag part of the file name, never the title or folders.
+            fname = tag_text(os.path.basename(path), ctx.movie.get("title"), ctx.movie.get("year"))
             has_dv = bool(_PAT_DV.search(fname))
             has_hdr10 = bool(_PAT_HDR10.search(fname))
             if has_dv and has_hdr10:
@@ -197,45 +202,51 @@ def dynamic_range(ctx: MovieContext) -> str | None:
 
 # ---- Source ------------------------------------------------------------------
 
-_SOURCES = {
-    r"\b(REMUX|BDREMUX|BD-REMUX)\b": "Remux",
-    r"\b(BLURAY|BD|BLU-RAY|BD1080P)\b": "Blu-ray",
-    r"\bBDRIP\b": "Blu-ray Rip",
-    r"\bWEB-DL|WEBDL\b": "Web-DL",
-    r"\bWEBRIP\b": "WebRip",
-    r"\bVODRIP\b": "VOD Rip",
-    r"\bHDRIP\b": "HD Rip",
-    r"\bHR-HDTV|HRHDTV\b": "HR-HDTV",
-    r"\bHDTV\b": "HDTV",
-    r"\bPDTV\b": "PDTV",
-    r"\bDVD\b": "DVD",
-    r"\bDVDRIP\b": "DVD Rip",
-    r"\bDVDSCR\b": "DVD Screener",
-    r"\bR5\b": "R5",
-    r"\bLDRIP\b": "LD Rip",
-    r"\bPPVRIP\b": "PPV Rip",
-    r"\bSDTV\b": "SDTV",
-    r"\bTVRIP\b": "TV Rip",
-    r"\bVHSRIP\b": "VHS Rip",
-    r"\bHDTC|HD-TC\b": "HDTC",
-    r"\bTC\b": "TC",
-    r"\bHDCAM|HD-CAM\b": "HDCAM",
-    r"\bHQCAM|HQ-CAM\b": "HQCAM",
-    r"\bTS\b": "TS",
-    r"\bCAM\b": "CAM",
-}
+# Tag -> label, checked in order. Tags are matched as whole tokens; any
+# non-alphanumeric character (".", "_", "-", space, brackets) separates tokens.
+_SOURCES = [
+    (("REMUX", "BDREMUX", "BD-REMUX"), "Remux"),
+    (("BLURAY", "BD", "BLU-RAY", "BD1080P"), "Blu-ray"),
+    (("BDRIP",), "Blu-ray Rip"),
+    (("WEB-DL", "WEBDL"), "Web-DL"),
+    (("WEBRIP",), "WebRip"),
+    (("VODRIP",), "VOD Rip"),
+    (("HDRIP",), "HD Rip"),
+    (("HR-HDTV", "HRHDTV"), "HR-HDTV"),
+    (("HDTV",), "HDTV"),
+    (("PDTV",), "PDTV"),
+    (("DVD",), "DVD"),
+    (("DVDRIP",), "DVD Rip"),
+    (("DVDSCR",), "DVD Screener"),
+    (("R5",), "R5"),
+    (("LDRIP",), "LD Rip"),
+    (("PPVRIP",), "PPV Rip"),
+    (("SDTV",), "SDTV"),
+    (("TVRIP",), "TV Rip"),
+    (("VHSRIP",), "VHS Rip"),
+    (("HDTC", "HD-TC"), "HDTC"),
+    (("TC",), "TC"),
+    (("HDCAM", "HD-CAM"), "HDCAM"),
+    (("HQCAM", "HQ-CAM"), "HQCAM"),
+    (("TS",), "TS"),
+    (("CAM",), "CAM"),
+]
+_SOURCE_PATTERNS = [
+    (re.compile(r"(?<![A-Z0-9])(?:" + "|".join(map(re.escape, tags)) + r")(?![A-Z0-9])", re.IGNORECASE), label)
+    for tags, label in _SOURCES
+]
 
 
 def _match_source(text: str) -> str | None:
-    for pattern, label in _SOURCES.items():
-        if re.search(pattern, text, re.IGNORECASE):
+    for pattern, label in _SOURCE_PATTERNS:
+        if pattern.search(text):
             return label
     return None
 
 
 @provider("Source", "source")
 def source(ctx: MovieContext) -> str | None:
-    found = _match_source(ctx.file_name.upper())
+    found = _match_source(ctx.tag_text)
     if found:
         return found
     for media in ctx.movie.get("Media", []):

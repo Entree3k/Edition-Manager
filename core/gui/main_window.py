@@ -8,7 +8,7 @@ import re
 import sys
 import threading
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -19,13 +19,16 @@ from ..logutil import mask_sensitive
 from ..paths import ASSETS_DIR, BACKUP_DIR, ROOT, UNDO_SNAPSHOT_FILE
 from ..plex import PlexClient
 from . import theme
+from .history_dialog import HistoryDialog
 from .search_dialog import SearchDialog
 from .settings_dialog import SettingsDialog
+from .setup_wizard import SetupWizard
 from .widgets import Card, MODULE_INFO
 from .worker import ProcessWorker
 
 APP_TITLE = "Edition Manager"
 MAX_LOG_BLOCKS = 1000
+SCHEDULER_CATCH_UP_MINUTES = 5  # a run missed by timer drift or a busy worker still starts within this window
 
 _FLAG_LABELS = {
     "--all": "Processing all movies",
@@ -168,6 +171,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._operation_errors = False
         self._log_entries = deque(maxlen=MAX_LOG_BLOCKS)
         self._connection_generation = 0
+        self._queued_flags: list[str] = []          # operations to run after the current one
+        self._scheduler_checked_until: datetime | None = None
 
         self.setWindowTitle(f"{APP_TITLE} for Plex")
         self.resize(1160, 900)
@@ -182,6 +187,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._check_connection()
 
         QtCore.QTimer.singleShot(0, self._apply_webhook_state)
+        if config.needs_setup(self.cfg):
+            QtCore.QTimer.singleShot(400, lambda: self.open_wizard(first_run=True))
 
         # Scheduler: check every minute whether the cron expression matches.
         self._scheduler_timer = QtCore.QTimer(self)
@@ -341,6 +348,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log_filter.textChanged.connect(self._render_log)
         self.follow_log = QtWidgets.QCheckBox("Auto-scroll")
         self.follow_log.setChecked(True)
+        self.btn_history = QtWidgets.QPushButton("History…")
+        self.btn_history.setObjectName("Text")
+        self.btn_history.setToolTip("See past runs, including scheduled and webhook runs (Ctrl+H)")
+        self.btn_history.setShortcut("Ctrl+H")
+        self.btn_history.clicked.connect(self.open_history)
         self.btn_export = QtWidgets.QPushButton("Export…")
         self.btn_export.setObjectName("Text")
         self.btn_export.clicked.connect(self._export_log)
@@ -350,6 +362,7 @@ class MainWindow(QtWidgets.QMainWindow):
         log_header.addStretch(1)
         log_header.addWidget(self.log_filter)
         log_header.addWidget(self.follow_log)
+        log_header.addWidget(self.btn_history)
         log_header.addWidget(self.btn_export)
         log_header.addWidget(self.btn_clear)
         log_layout.addLayout(log_header)
@@ -492,10 +505,10 @@ class MainWindow(QtWidgets.QMainWindow):
     _OK_PAT = re.compile(r"\b(completed successfully|complete\.|connected to server|backup complete|done\.)\b", re.I)
 
     @QtCore.Slot(str)
-    def append_log(self, text: str) -> None:
+    def append_log(self, text: str, from_webhook: bool = False) -> None:
         text = mask_sensitive(text)
         self._log_entries.append(text)
-        if self._current_worker and self._ERROR_PAT.search(text):
+        if self._current_worker and not from_webhook and self._ERROR_PAT.search(text):
             self._operation_errors = True
         if self.log_filter.text().casefold() in text.casefold():
             self._append_log_line(text)
@@ -539,7 +552,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ---- Running operations --------------------------------------------------------------
 
-    def run_flag(self, flag: str) -> None:
+    def run_flag(self, flag: str, trigger: str = "gui") -> None:
         if self._current_worker is not None:
             return
         self._set_buttons_enabled(False)
@@ -552,7 +565,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.setValue(0)
         self.progress_detail.setText("Preparing operation…")
 
-        worker = ProcessWorker(flag, self)
+        worker = ProcessWorker(flag, self, trigger=trigger)
         worker.line.connect(self.append_log)
         worker.progress.connect(self._set_progress)
         worker.started.connect(lambda: self.progress.setRange(0, 0))
@@ -598,6 +611,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.progress_detail.setText("Review the activity log for details before trying again.")
             self.append_log(f"Error: operation exited with code {code}.")
 
+        if self._queued_flags:
+            if code == 0 and not self._cancel_requested:
+                next_flag = self._queued_flags.pop(0)
+                QtCore.QTimer.singleShot(0, lambda: self.run_flag(next_flag))
+            else:
+                self._queued_flags.clear()
+                self.append_log("Skipped the remaining queued operations because the previous one did not finish.")
+
     def cancel_current_operation(self) -> None:
         if self._current_worker:
             self._cancel_requested = True
@@ -630,6 +651,29 @@ class MainWindow(QtWidgets.QMainWindow):
             self._render_log()
             self._check_connection()
             self._apply_webhook_state()
+        elif dialog.run_wizard_requested:
+            self.open_wizard(first_run=False)
+
+    def open_wizard(self, first_run: bool = False) -> None:
+        if self._current_worker is not None:
+            QtWidgets.QMessageBox.information(
+                self, "Setup Wizard", "Please wait for the current operation to finish first.")
+            return
+        wizard = SetupWizard(self, first_run=first_run)
+        if wizard.exec() != QtWidgets.QDialog.Accepted:
+            return
+        self.cfg = config.load()
+        self._refresh_dashboard()
+        self._check_connection()
+        self._apply_webhook_state()
+        self.append_log("Setup complete. Settings saved.")
+        flags = (["--backup"] if wizard.run_backup else []) + (["--all"] if wizard.run_process else [])
+        if flags:
+            self._queued_flags = flags[1:]
+            self.run_flag(flags[0])
+
+    def open_history(self) -> None:
+        HistoryDialog(self).exec()
 
     def open_search(self) -> None:
         plex = PlexClient(self.cfg.address, self.cfg.token)
@@ -696,25 +740,41 @@ class MainWindow(QtWidgets.QMainWindow):
         cfg = config.load()  # re-read so settings changes apply live
         self.cfg = cfg
         self._refresh_dashboard()
-        if not cfg.scheduler_enabled or self._current_worker is not None:
+        now = datetime.now().replace(second=0, microsecond=0)
+        if not cfg.scheduler_enabled:
+            self._scheduler_checked_until = now
             return
-        if not cron.matches_now(cfg.scheduler_cron):
+        if self._current_worker is not None:
+            return  # don't advance: a due run can still start shortly after this one ends
+
+        # Check every minute since the last check, not just "now": the 60 s timer
+        # drifts and can step over the scheduled minute entirely.
+        earliest = now - timedelta(minutes=SCHEDULER_CATCH_UP_MINUTES)
+        start = max(earliest, (self._scheduler_checked_until or now - timedelta(minutes=1)) + timedelta(minutes=1))
+        self._scheduler_checked_until = now
+        due = None
+        minute = start
+        while minute <= now:
+            if cron.matches_now(cfg.scheduler_cron, minute):
+                due = minute
+            minute += timedelta(minutes=1)
+        if due is None:
             return
-        # Avoid double-running within the same minute.
-        now = datetime.now()
+
+        # Avoid running twice for the same scheduled minute.
         if cfg.scheduler_last_run:
             try:
                 last = datetime.strptime(cfg.scheduler_last_run, "%Y-%m-%d %H:%M:%S")
-                if last.replace(second=0, microsecond=0) == now.replace(second=0, microsecond=0):
+                if last.replace(second=0, microsecond=0) >= due:
                     return
             except ValueError:
                 pass
 
         self.append_log(f"[Scheduler] Starting scheduled processing (cron: {cfg.scheduler_cron})...")
-        cfg.scheduler_last_run = now.strftime("%Y-%m-%d %H:%M:%S")
+        cfg.scheduler_last_run = due.strftime("%Y-%m-%d %H:%M:%S")
         config.save(cfg)
         self.cfg = cfg
-        self.run_flag("--all")
+        self.run_flag("--all", trigger="scheduler")
 
     # ---- Webhook subprocess ----------------------------------------------------------------
 
@@ -736,6 +796,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _start_webhook(self) -> None:
         if self._webhook_proc and self._webhook_proc.state() != QtCore.QProcess.NotRunning:
             return
+        if config.ensure_webhook_secret(self.cfg):
+            self.append_log("Generated a webhook secret. Copy the webhook URL from Settings → Server into Plex.")
         self.append_log("Starting webhook server…")
         self._webhook_recent = deque(maxlen=100)
         self._webhook_buffer = ""
@@ -764,12 +826,12 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_webhook_error(self, message: str) -> None:
         self.webhook_status.setText("Webhook failed · Check activity")
-        self.append_log(f"Error: webhook process: {message}")
+        self.append_log(f"Error: webhook process: {message}", from_webhook=True)
 
     def _on_webhook_finished(self, code: int, _status) -> None:
         self._on_webhook_output()
         self.webhook_status.setText("Webhook stopped")
-        self.append_log(f"Webhook server stopped (exit={code}).")
+        self.append_log(f"Webhook server stopped (exit={code}).", from_webhook=True)
 
     def _stop_webhook(self) -> None:
         if self._webhook_proc and self._webhook_proc.state() != QtCore.QProcess.NotRunning:
@@ -797,7 +859,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if line in self._webhook_recent:
                 continue
             self._webhook_recent.append(line)
-            self.append_log(f"[webhook] {line}")
+            self.append_log(f"[webhook] {line}", from_webhook=True)
 
     # ---- System tray ----------------------------------------------------------------------
 
@@ -818,6 +880,7 @@ class MainWindow(QtWidgets.QMainWindow):
         menu.addSeparator()
         menu.addAction("Process All Movies").triggered.connect(lambda: self.run_flag("--all"))
         menu.addAction("Backup Editions").triggered.connect(lambda: self.run_flag("--backup"))
+        menu.addAction("Run History").triggered.connect(lambda: (self._tray_show(), self.open_history()))
         menu.addSeparator()
         menu.addAction("Quit").triggered.connect(self._tray_quit)
         self._tray_icon.setContextMenu(menu)

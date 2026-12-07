@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from . import MovieContext, provider
 
 _TITLE_KEYWORDS = [
@@ -28,12 +30,17 @@ _SUBTYPE_KEYWORDS = [
 _EXCLUDED = {"Trailer", "Special Features"}
 
 
+def _has_word(keyword: str, text: str) -> bool:
+    """Whole-word match, so "spot" does not fire on "Spotlight" nor "qa" on "Aquaman"."""
+    return re.search(rf"(?<![a-z0-9]){re.escape(keyword)}s?(?![a-z0-9])", text) is not None
+
+
 def _classify(extra: dict) -> str:
     title = (extra.get("title") or "").lower()
     subtype = (extra.get("subtype") or extra.get("type") or "").lower()
 
     for keywords, label in _TITLE_KEYWORDS:
-        if any(k in title for k in keywords):
+        if any(_has_word(k, title) for k in keywords):
             return label
     for keyword, label in _SUBTYPE_KEYWORDS:
         if keyword in subtype:

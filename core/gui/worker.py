@@ -7,6 +7,8 @@ from pathlib import Path
 
 from PySide6 import QtCore
 
+from ..history import TRIGGER_ENV
+
 CLI_SCRIPT = Path(__file__).resolve().parent.parent.parent / "edition_manager.py"
 
 _WIN_NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
@@ -24,7 +26,7 @@ class ProcessWorker(QtCore.QObject):
     progress = QtCore.Signal(int)
     finished = QtCore.Signal(int)
 
-    def __init__(self, flag: str, parent=None):
+    def __init__(self, flag: str, parent=None, trigger: str = "gui"):
         super().__init__(parent)
         self.flag = flag
         self._buffer = ""
@@ -34,6 +36,7 @@ class ProcessWorker(QtCore.QObject):
         self.proc.setWorkingDirectory(str(CLI_SCRIPT.parent))
         env = QtCore.QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONIOENCODING", "utf-8")
+        env.insert(TRIGGER_ENV, trigger)  # recorded in run history (gui / scheduler)
         self.proc.setProcessEnvironment(env)
         self.proc.setProcessChannelMode(QtCore.QProcess.MergedChannels)
         if sys.platform.startswith("win"):

@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, UTC
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .paths import BACKUP_DIR, UNDO_SNAPSHOT_FILE
-from .plex import PlexClient
+from .plex import PlexClient, validate_rating_key
 from .progress import Progress
 
 logger = logging.getLogger(__name__)
@@ -33,17 +34,24 @@ def latest_backup() -> Path | None:
     return files[-1] if files else None
 
 
-def _snapshot_editions(plex: PlexClient) -> dict[str, dict]:
-    """Capture {ratingKey: {title, editionTitle}} for every movie on the server."""
+def _snapshot_editions(plex: PlexClient, strict: bool = False) -> dict[str, dict]:
+    """Capture {ratingKey: {title, editionTitle}} for every movie on the server.
+
+    With strict=True a library that cannot be read raises instead of being
+    skipped, so callers that rely on a complete picture (undo, restore) never
+    act on a partial one.
+    """
     data = {}
     for section in plex.movie_sections():
         try:
             for movie in plex.section_movies(section["key"]):
-                data[movie["ratingKey"]] = {
+                data[str(movie["ratingKey"])] = {
                     "title": movie.get("title", ""),
                     "editionTitle": movie.get("editionTitle", ""),
                 }
         except Exception as err:
+            if strict:
+                raise RuntimeError(f"could not read library {section.get('title', '?')}: {err}") from err
             logger.warning(f"Error fetching library {section.get('title', '?')}: {err}")
     return data
 
@@ -59,7 +67,7 @@ def _write_json_atomic(path: Path, payload: dict) -> None:
 def backup_metadata(plex: PlexClient, backup_file: Path | None = None) -> Path:
     payload = {
         "version": "1.0",
-        "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "data": _snapshot_editions(plex),
     }
     if backup_file is None:
@@ -81,91 +89,141 @@ def prune_old_backups(keep: int = KEEP_BACKUPS) -> None:
             logger.warning(f"Could not delete old backup '{path}': {err}")
 
 
-def _restore_editions(plex: PlexClient, data: dict) -> None:
-    items = list(data.items())
-    progress = Progress()
-    progress.set_total(len(items))
+def _restore_editions(plex: PlexClient, data: dict) -> dict[str, int]:
+    """Write back edition titles from a snapshot, skipping movies already correct.
 
-    def _restore_one(pair):
-        rating_key, meta = pair
+    Returns counts: restored, unchanged, missing (no longer on the server),
+    invalid (malformed entries) and failed.
+    """
+    counts = {"restored": 0, "unchanged": 0, "missing": 0, "invalid": 0, "failed": 0}
+    current = _snapshot_editions(plex, strict=True)
+
+    to_write = []
+    for rating_key, meta in data.items():
         try:
-            plex.restore_edition(rating_key, meta.get("editionTitle", ""))
+            key = validate_rating_key(rating_key)
+            desired = meta.get("editionTitle", "") or "" if isinstance(meta, dict) else None
+            if not isinstance(desired, str):
+                raise ValueError("editionTitle is not text")
+        except ValueError as err:
+            counts["invalid"] += 1
+            logger.warning(f"Skipping invalid backup entry {str(rating_key)[:40]!r}: {err}")
+            continue
+        if key not in current:
+            counts["missing"] += 1
+        elif (current[key].get("editionTitle") or "") == desired:
+            counts["unchanged"] += 1
+        else:
+            to_write.append((key, desired, current[key].get("title", "")))
+
+    logger.info(f"{len(to_write)} movies need restoring; {counts['unchanged']} already match the backup.")
+    progress = Progress()
+    progress.set_total(len(to_write))
+    lock = threading.Lock()
+
+    def _restore_one(item):
+        rating_key, edition, title = item
+        try:
+            plex.restore_edition(rating_key, edition)
+            outcome = "restored"
+            logger.info(f"Restored: {title or rating_key} -> {edition or '(no edition)'}")
         except Exception as err:
+            outcome = "failed"
             logger.error(f"Failed restore id={rating_key}: {err}")
-        finally:
-            progress.step()
+        with lock:
+            counts[outcome] += 1
+        progress.step()
 
     with ThreadPoolExecutor(max_workers=RESTORE_WORKERS) as executor:
-        futures = [executor.submit(_restore_one, pair) for pair in items]
+        futures = [executor.submit(_restore_one, item) for item in to_write]
         for _ in as_completed(futures):
             pass
 
+    logger.info(
+        f"Summary: {counts['restored']} restored, {counts['unchanged']} unchanged, "
+        f"{counts['missing']} no longer in Plex, {counts['invalid']} invalid, {counts['failed']} failed"
+    )
+    return counts
 
-def restore_metadata(plex: PlexClient, backup_file: Path | str | None = None) -> bool:
+
+def _load_backup_data(path: Path) -> dict | None:
+    """Read a backup/snapshot file; returns its {ratingKey: meta} mapping or None if unusable."""
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except (OSError, ValueError) as err:
+        logger.error(f"Could not read {path.name}: {err}")
+        return None
+    data = payload.get("data", payload) if isinstance(payload, dict) else None  # tolerate pre-1.0 format
+    if not isinstance(data, dict):
+        logger.error(f"{path.name} is not an Edition Manager backup file.")
+        return None
+    return data
+
+
+def restore_metadata(plex: PlexClient, backup_file: Path | str | None = None) -> dict[str, int] | None:
+    """Restore edition titles from a backup. Returns counts, or None if nothing could be restored."""
     if backup_file is None:
         backup_file = latest_backup()
         if not backup_file:
             logger.error("No backup files found.")
-            return False
+            return None
         logger.info(f"Using latest backup: {backup_file}")
 
     backup_file = Path(backup_file)
     if not backup_file.exists():
         logger.error(f"Backup file not found: {backup_file}")
-        return False
+        return None
 
-    with backup_file.open("r", encoding="utf-8") as f:
-        payload = json.load(f)
-    data = payload.get("data", payload)  # tolerate pre-1.0 format
+    data = _load_backup_data(backup_file)
+    if data is None:
+        return None
 
     logger.info(f"Starting restore from {backup_file} for {len(data)} movies")
-    _restore_editions(plex, data)
+    counts = _restore_editions(plex, data)
     logger.info("Restore complete.")
-    return True
+    return counts
 
 
 # ---- Undo snapshot -----------------------------------------------------------
 
 def create_undo_snapshot(plex: PlexClient) -> Path | None:
+    """Save every movie's current edition title. Returns None if the snapshot is incomplete."""
     try:
-        data = _snapshot_editions(plex)
+        data = _snapshot_editions(plex, strict=True)
     except Exception as err:
-        logger.warning(f"Could not create undo snapshot: {err}")
+        logger.error(f"Could not create undo snapshot: {err}")
         return None
 
     payload = {
         "version": "1.0",
         "type": "undo_snapshot",
-        "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "data": data,
     }
     try:
         _write_json_atomic(UNDO_SNAPSHOT_FILE, payload)
     except Exception as err:
-        logger.warning(f"Could not write undo snapshot: {err}")
+        logger.error(f"Could not write undo snapshot: {err}")
         return None
     logger.info(f"Undo snapshot created with {len(data)} movies.")
     return UNDO_SNAPSHOT_FILE
 
 
-def restore_undo_snapshot(plex: PlexClient) -> bool:
+def restore_undo_snapshot(plex: PlexClient) -> dict[str, int] | None:
+    """Revert to the undo snapshot. Returns counts, or None if there is nothing usable to undo."""
     if not UNDO_SNAPSHOT_FILE.exists():
         logger.error("No undo snapshot available.")
-        return False
+        return None
 
-    try:
-        with UNDO_SNAPSHOT_FILE.open("r", encoding="utf-8") as f:
-            payload = json.load(f)
-    except Exception as err:
-        logger.error(f"Could not read undo snapshot: {err}")
-        return False
-
-    data = payload.get("data", {})
+    data = _load_backup_data(UNDO_SNAPSHOT_FILE)
+    if data is None:
+        return None
     if not data:
         logger.error("Undo snapshot is empty.")
-        return False
+        return None
 
     logger.info(f"Restoring from undo snapshot ({len(data)} movies)...")
-    _restore_editions(plex, data)
+    counts = _restore_editions(plex, data)
     logger.info("Undo restore complete.")
-    return True
+    return counts

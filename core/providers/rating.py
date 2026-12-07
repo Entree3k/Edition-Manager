@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
+import json
 import logging
 import re
 import threading
 import time
+from pathlib import Path
 from urllib.parse import quote
 
-import requests
-
+from .. import net
+from ..paths import LETTERBOXD_CACHE_FILE
 from . import MovieContext, provider
 
 logger = logging.getLogger(__name__)
@@ -27,7 +30,7 @@ def rating(ctx: MovieContext) -> str | None:
     if source == "rotten_tomatoes":
         return _rotten_tomatoes(ctx.movie, ctx.config.rotten_tomatoes_type)
     if source == "letterboxd":
-        return _letterboxd(ctx.movie)
+        return _letterboxd(ctx.movie, ctx.config.letterboxd_cache_days)
     # "imdb" (historical name) — actually TMDb vote_average on a 0-10 scale.
     return _tmdb(ctx.movie, ctx.config.tmdb_api_key)
 
@@ -42,8 +45,8 @@ def _tmdb(movie: dict, api_key: str) -> str | None:
     if not title or not year:
         return None
     try:
-        resp = requests.get(
-            "https://api.themoviedb.org/3/search/movie",
+        resp = net.request(
+            "GET", "https://api.themoviedb.org/3/search/movie",
             params={"api_key": api_key, "query": title, "year": year},
             timeout=10,
         )
@@ -80,41 +83,108 @@ def _rotten_tomatoes(movie: dict, rt_type: str) -> str | None:
     return critic or audience
 
 
-# ---- Letterboxd (scraped, cached) ---------------------------------------------
+# ---- Letterboxd (scraped, cached on disk) -------------------------------------
 
-# key -> (value, expires_at). Hits cached 24h, misses 1h so transient network
-# errors don't permanently skip a movie for the session.
-_lb_cache: dict[str, tuple] = {}
-_lb_lock = threading.Lock()
-_LB_CACHE_MAX = 500
-_LB_HIT_TTL = 86_400
-_LB_MISS_TTL = 3_600
+DAY = 86_400
+MISS_TTL = DAY            # films not found are retried after a day
+SAVE_EVERY = 20           # write the cache file after this many new lookups
+PRUNE_AFTER = 90 * DAY    # drop entries not refreshed for this long
 
 
-def _lb_cache_get(key: str):
-    """Return (hit, value); hit is True even for a cached miss (value None)."""
-    with _lb_lock:
-        entry = _lb_cache.get(key)
+class RatingCache:
+    """Letterboxd ratings persisted to cache/letterboxd_ratings.json.
+
+    A rating is reused for `cache_days` days, then fetched again so it stays
+    accurate as new reviews come in. If a refresh fails (network error,
+    Letterboxd unavailable) the last known rating is kept and retried next run.
+    """
+
+    def __init__(self, path: Path = LETTERBOXD_CACHE_FILE):
+        self.path = path
+        self._entries: dict[str, dict] | None = None  # key -> {"value", "fetched"}
+        self._dirty = 0
+        self._lock = threading.Lock()
+
+    def _load(self) -> dict[str, dict]:
+        if self._entries is None:
+            self._entries = self._read_file()
+        return self._entries
+
+    def _read_file(self) -> dict[str, dict]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        entries = data.get("entries", {}) if isinstance(data, dict) else {}
+        if not isinstance(entries, dict):
+            return {}
+        return {k: v for k, v in entries.items()
+                if isinstance(v, dict) and isinstance(v.get("fetched"), (int, float))}
+
+    def lookup(self, key: str, cache_days: int) -> tuple[bool, str | None]:
+        """Return (fresh, value). fresh=False means the caller should fetch again;
+        value may still hold the last known rating to fall back on."""
+        with self._lock:
+            entry = self._load().get(key)
         if entry is None:
             return False, None
-        value, expires_at = entry
-        if time.monotonic() >= expires_at:
-            del _lb_cache[key]
-            return False, None
-        return True, value
+        value = entry.get("value")
+        ttl = cache_days * DAY if value is not None else min(MISS_TTL, cache_days * DAY)
+        return time.time() - entry["fetched"] < ttl, value
+
+    def store(self, key: str, value: str | None) -> None:
+        with self._lock:
+            self._load()[key] = {"value": value, "fetched": time.time()}
+            self._dirty += 1
+            should_save = self._dirty >= SAVE_EVERY
+        if should_save:
+            self.save()
+
+    def save(self) -> None:
+        """Merge with the file on disk (another process may have written it) and save atomically."""
+        with self._lock:
+            if not self._dirty or self._entries is None:
+                return
+            merged = self._read_file()
+            for key, entry in self._entries.items():
+                if key not in merged or entry["fetched"] >= merged[key]["fetched"]:
+                    merged[key] = entry
+            cutoff = time.time() - PRUNE_AFTER
+            merged = {k: v for k, v in merged.items() if v["fetched"] >= cutoff}
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"version": 1, "entries": merged}, ensure_ascii=False),
+                               encoding="utf-8")
+                tmp.replace(self.path)
+                self._entries = merged
+                self._dirty = 0
+            except OSError as err:
+                logger.warning(f"Could not save Letterboxd rating cache: {err}")
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries = {}
+            self._dirty = 0
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError as err:
+                logger.warning(f"Could not delete Letterboxd rating cache: {err}")
+
+    def size(self) -> int:
+        return len(self._read_file())
 
 
-def _lb_cache_set(key: str, value) -> None:
-    ttl = _LB_HIT_TTL if value is not None else _LB_MISS_TTL
-    with _lb_lock:
-        if len(_lb_cache) >= _LB_CACHE_MAX:
-            now = time.monotonic()
-            for k in [k for k, (_, exp) in _lb_cache.items() if exp <= now]:
-                del _lb_cache[k]
-            if len(_lb_cache) >= _LB_CACHE_MAX:  # still full: drop oldest 100
-                for k in list(_lb_cache)[:100]:
-                    del _lb_cache[k]
-        _lb_cache[key] = (value, time.monotonic() + ttl)
+_cache = RatingCache()
+atexit.register(_cache.save)
+
+
+def clear_letterboxd_cache() -> None:
+    _cache.clear()
+
+
+def letterboxd_cache_size() -> int:
+    return _cache.size()
 
 
 def _title_to_slug(title: str) -> str:
@@ -129,13 +199,30 @@ _LB_RATING_PATTERNS = [
     re.compile(r'<meta\s+name="twitter:data2"\s+content="([\d.]+)\s+out\s+of\s+5"', re.IGNORECASE),
     re.compile(r'class="average-rating"[^>]*>\s*<a[^>]*>([\d.]+)</a>', re.IGNORECASE),
 ]
+# The page title carries the release year: <meta property="og:title" content="Dune (2021)" />
+_LB_YEAR_PATTERN = re.compile(r'<meta\s+property="og:title"\s+content="[^"]*\((\d{4})\)"', re.IGNORECASE)
 
 
-def _lb_rating_from_url(url: str) -> str | None:
+def _year_matches(page: str, year) -> bool:
+    """False only when the page clearly belongs to a different film (year off by more than 1)."""
+    if not year:
+        return True
+    match = _LB_YEAR_PATTERN.search(page)
+    if not match:
+        return True
     try:
-        resp = requests.get(url, headers=_BROWSER_HEADERS, timeout=10)
+        return abs(int(match.group(1)) - int(year)) <= 1
+    except ValueError:
+        return True
+
+
+def _lb_rating_from_url(url: str, year=None) -> str | None:
+    try:
+        resp = net.request("GET", url, headers=_BROWSER_HEADERS, timeout=10, attempts=3)
         if resp.status_code != 200:
             return None
+        if not _year_matches(resp.text, year):
+            return None  # e.g. /film/dune/ is the 1984 film, not Dune (2021)
         for pattern in _LB_RATING_PATTERNS:
             match = pattern.search(resp.text)
             if match:
@@ -151,9 +238,9 @@ def _lb_search_slug(title: str, year) -> str | None:
     """Fallback search when the locally-built slug doesn't match a film page."""
     query = f"{title} {year}" if year else title
     try:
-        resp = requests.get(
-            f"https://letterboxd.com/search/films/{quote(query, safe='')}/",
-            headers=_BROWSER_HEADERS, timeout=10,
+        resp = net.request(
+            "GET", f"https://letterboxd.com/search/films/{quote(query, safe='')}/",
+            headers=_BROWSER_HEADERS, timeout=10, attempts=3,
         )
         if resp.status_code == 200:
             match = re.search(r'data-film-slug="([^"]+)"', resp.text)
@@ -164,36 +251,40 @@ def _lb_search_slug(title: str, year) -> str | None:
     return None
 
 
-def _letterboxd(movie: dict) -> str | None:
+def _fetch_letterboxd(title: str, year) -> str | None:
+    slug = _title_to_slug(title)
+    urls = []
+    if year:  # year-suffixed slug first: it pins the right film when a title was remade
+        urls.append(f"https://letterboxd.com/film/{slug}-{year}/")
+    urls.append(f"https://letterboxd.com/film/{slug}/")
+    for url in urls:
+        result = _lb_rating_from_url(url, year)
+        if result:
+            return result
+
+    search_slug = _lb_search_slug(title, year)
+    if search_slug:
+        return _lb_rating_from_url(f"https://letterboxd.com/film/{search_slug}/", year)
+    return None
+
+
+def _letterboxd(movie: dict, cache_days: int = 7) -> str | None:
     title, year = movie.get("title"), movie.get("year")
     if not title:
         return None
 
-    cache_key = f"{title}:{year}"
-    hit, cached = _lb_cache_get(cache_key)
-    if hit:
+    key = f"{title.strip().lower()}|{year or ''}"
+    fresh, cached = _cache.lookup(key, cache_days)
+    if fresh:
         return cached
 
     try:
-        slug = _title_to_slug(title)
-        urls = [f"https://letterboxd.com/film/{slug}/"]
-        if year:  # year-suffixed slug handles remakes/disambiguation
-            urls.append(f"https://letterboxd.com/film/{slug}-{year}/")
-
-        for url in urls:
-            result = _lb_rating_from_url(url)
-            if result:
-                _lb_cache_set(cache_key, result)
-                return result
-
-        search_slug = _lb_search_slug(title, year)
-        if search_slug:
-            result = _lb_rating_from_url(f"https://letterboxd.com/film/{search_slug}/")
-            if result:
-                _lb_cache_set(cache_key, result)
-                return result
+        result = _fetch_letterboxd(title, year)
     except Exception as err:
         logger.error(f"Error fetching Letterboxd rating for {title}: {err}")
+        result = None
 
-    _lb_cache_set(cache_key, None)
-    return None
+    if result is None and cached is not None:
+        return cached  # refresh failed: keep the last known rating, retry next run
+    _cache.store(key, result)
+    return result

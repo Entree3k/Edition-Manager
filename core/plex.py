@@ -7,10 +7,32 @@ import threading
 
 import requests
 
+from . import net
+
 logger = logging.getLogger(__name__)
 
 HTTP_TIMEOUT = 30
-HTTP_RETRIES = 3
+
+
+def validate_rating_key(rating_key) -> str:
+    """Return the ratingKey as a string, or raise ValueError if it is not purely numeric.
+
+    Plex ratingKeys are always integers. Rejecting anything else stops a crafted
+    value (from a webhook payload or a backup file) from steering requests to
+    other Plex API paths, since the key is interpolated into the URL.
+    """
+    key = str(rating_key).strip() if isinstance(rating_key, (str, int)) and not isinstance(rating_key, bool) else ""
+    if not key.isascii() or not key.isdigit():
+        raise ValueError(f"Invalid ratingKey: {str(rating_key)[:40]!r}")
+    return key
+
+
+def edition_locked(movie: dict) -> bool | None:
+    """Whether Plex reports the editionTitle field as locked (None if unknown)."""
+    fields = movie.get("Field")
+    if not isinstance(fields, list):
+        return None
+    return any(f.get("name") == "editionTitle" and f.get("locked") for f in fields if isinstance(f, dict))
 
 
 class PlexClient:
@@ -32,23 +54,18 @@ class PlexClient:
             self._local.session = requests.Session()
         return self._local.session
 
+    def _request(self, method: str, path: str, **kwargs) -> requests.Response:
+        """Send a request with retry/backoff; raise for any final HTTP error status."""
+        kwargs.setdefault("timeout", HTTP_TIMEOUT)
+        resp = net.request(method, f"{self.address}{path}", session=self._session(), **kwargs)
+        resp.raise_for_status()
+        return resp
+
     def get_json(self, path: str, timeout: int = HTTP_TIMEOUT) -> dict:
-        url = f"{self.address}{path}"
-        last_err = None
-        for attempt in range(HTTP_RETRIES):
-            try:
-                resp = self._session().get(url, headers=self._headers, timeout=timeout)
-                resp.raise_for_status()
-                return resp.json()
-            except (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as err:
-                last_err = err
-        raise last_err
+        return self._request("GET", path, headers=self._headers, timeout=timeout).json()
 
     def put(self, path: str, params: dict) -> None:
-        self._session().put(
-            f"{self.address}{path}", headers={"X-Plex-Token": self.token},
-            params=params, timeout=HTTP_TIMEOUT,
-        )
+        self._request("PUT", path, headers={"X-Plex-Token": self.token}, params=params)
 
     # ---- server / libraries ---------------------------------------------
 
@@ -88,7 +105,7 @@ class PlexClient:
     # ---- metadata ---------------------------------------------------------
 
     def metadata(self, rating_key) -> dict | None:
-        data = self.get_json(f"/library/metadata/{rating_key}")
+        data = self.get_json(f"/library/metadata/{validate_rating_key(rating_key)}")
         items = data.get("MediaContainer", {}).get("Metadata") or []
         return items[0] if items else None
 
@@ -99,10 +116,11 @@ class PlexClient:
         Falls back to individual fetches if a batch fails.
         """
         result: dict[str, dict] = {}
-        for i in range(0, len(rating_keys), batch_size):
-            batch = rating_keys[i:i + batch_size]
+        keys = [validate_rating_key(k) for k in rating_keys]
+        for i in range(0, len(keys), max(1, batch_size)):
+            batch = keys[i:i + batch_size]
             try:
-                data = self.get_json(f"/library/metadata/{','.join(str(k) for k in batch)}")
+                data = self.get_json(f"/library/metadata/{','.join(batch)}")
                 for item in data.get("MediaContainer", {}).get("Metadata", []) or []:
                     result[str(item.get("ratingKey"))] = item
             except Exception as err:
@@ -111,46 +129,58 @@ class PlexClient:
                     try:
                         item = self.metadata(key)
                         if item:
-                            result[str(key)] = item
+                            result[key] = item
                     except Exception as err2:
                         logger.warning(f"Metadata fetch failed for {key}: {err2}")
         return result
 
     def extras(self, rating_key) -> list[dict]:
         try:
-            data = self.get_json(f"/library/metadata/{rating_key}/extras", timeout=8)
+            data = self.get_json(f"/library/metadata/{validate_rating_key(rating_key)}/extras", timeout=8)
         except Exception:
             return []
         return data.get("MediaContainer", {}).get("Metadata", []) or []
 
     def image_bytes(self, path: str, timeout: int = 10) -> bytes:
-        resp = self._session().get(
-            f"{self.address}{path}", headers={"X-Plex-Token": self.token}, timeout=timeout
-        )
-        resp.raise_for_status()
-        return resp.content
+        return self._request("GET", path, headers={"X-Plex-Token": self.token}, timeout=timeout).content
 
     # ---- edition titles ----------------------------------------------------
 
-    def set_edition(self, rating_key, edition_title: str) -> None:
-        """Clear then set+lock the edition title (clearing first releases the lock)."""
-        self.clear_edition(rating_key)
-        if edition_title:
-            self.put(f"/library/metadata/{rating_key}", {
-                "type": 1, "id": rating_key,
+    def set_edition(self, rating_key, edition_title: str, previous: str | None = None) -> None:
+        """Clear then set+lock the edition title (clearing first releases the lock).
+
+        If setting the new title fails after the clear succeeded, the previous
+        title (when known) is put back so the movie is not left without one.
+        """
+        key = validate_rating_key(rating_key)
+        self.clear_edition(key)
+        if not edition_title:
+            return
+        try:
+            self.put(f"/library/metadata/{key}", {
+                "type": 1, "id": key,
                 "editionTitle.value": edition_title, "editionTitle.locked": 1,
             })
+        except Exception:
+            if previous:
+                try:
+                    self.restore_edition(key, previous)
+                except Exception as err:
+                    logger.warning(f"Could not roll back edition for {key}: {err}")
+            raise
 
     def clear_edition(self, rating_key) -> None:
-        self.put(f"/library/metadata/{rating_key}", {
-            "type": 1, "id": rating_key,
+        key = validate_rating_key(rating_key)
+        self.put(f"/library/metadata/{key}", {
+            "type": 1, "id": key,
             "editionTitle.value": "", "editionTitle.locked": 0,
         })
 
     def restore_edition(self, rating_key, edition_title: str) -> None:
         """Set an edition title exactly as stored in a backup (locked only if non-empty)."""
-        self.put(f"/library/metadata/{rating_key}", {
-            "type": 1, "id": rating_key,
+        key = validate_rating_key(rating_key)
+        self.put(f"/library/metadata/{key}", {
+            "type": 1, "id": key,
             "editionTitle.value": edition_title,
             "editionTitle.locked": 1 if edition_title else 0,
         })
